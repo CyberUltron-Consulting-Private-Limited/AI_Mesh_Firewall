@@ -396,6 +396,8 @@ services:
       VITE_DEMO_PROXY: http://demo:8770
       VITE_GATEWAY_BASE_URL: ${VITE_GATEWAY_BASE_URL:-http://127.0.0.1:8180}
       VITE_BACKEND_BASE_URL: ${VITE_BACKEND_BASE_URL:-http://127.0.0.1:8180}
+      # Module 2 (prodtest): live SOC / enforcement notification channel
+      VITE_ENABLE_REALTIME_NOTIFICATIONS: ${VITE_ENABLE_REALTIME_NOTIFICATIONS:-true}
     depends_on:
       control: { condition: service_healthy }
       demo: { condition: service_started }
