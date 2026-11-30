@@ -1,0 +1,53 @@
+{
+  "_comment": [
+    "C5 Cloud Monitoring SYNTHETIC MONITOR definition — the version-controlled JSON",
+    "payload consumed by the design Decision D3 fallback in ../synthetic.tf (R16.5/R16.7/R19.2).",
+    "",
+    "WHY THIS FILE EXISTS (D3): the Terraform google/google-beta providers have thin/absent",
+    "coverage for Cloud Monitoring SYNTHETIC MONITORS (distinct from plain uptime checks — a",
+    "synthetic monitor is a Cloud Function v2 running the C5 allow+block checker and is modeled",
+    "by the Monitoring API as an uptimeCheckConfig carrying a `syntheticMonitor` field, NOT an",
+    "`httpCheck`). So instead of a native resource, synthetic.tf applies THIS payload via a",
+    "null_resource + local-exec that POSTs it to the Monitoring v3 API (or runs `gcloud monitoring",
+    "uptime create ... --synthetic-target`). Keeping the body here (not inline in HCL) makes the",
+    "fallback version-controlled and re-appliable, exactly as D3 specifies.",
+    "",
+    "SHAPE: this is the request body for",
+    "  POST https://monitoring.googleapis.com/v3/projects/<PROJECT_ID>/uptimeCheckConfigs",
+    "A synthetic monitor is an uptimeCheckConfig whose `syntheticMonitor.cloudFunctionV2.name`",
+    "points at the deployed Cloud Function v2 that runs deploy/observability/synthetic/",
+    "synthetic_check.py's `handler` entrypoint. The checker asserts allow->HTTP 200 and",
+    "block->HTTP 400 error.code=content_filter (design Property P6); on any assertion failure the",
+    "monitor run is recorded as failed and the alert policy in synthetic.tf fires (R16.5).",
+    "",
+    "PLACEHOLDERS (substituted at apply time by synthetic.tf's local-exec from Terraform vars —",
+    "they are NOT secrets and NOT hardcoded thresholds; the one tunable, the run period, is",
+    "resolved from the C9 registry var.synthetic_check_period_s per Property P4):",
+    "  __PROJECT_ID__            -> var.project_id            (e.g. aisecshield-prod)",
+    "  __SYNTHETIC_FUNCTION__    -> the deployed Cloud Function v2 resource name",
+    "                               projects/<project>/locations/<region>/functions/<fn>",
+    "  __PERIOD_SECONDS__        -> var.synthetic_check_period_s   (C9 registry; P4)",
+    "",
+    "No raw prompt/PII/secret appears here: the request bodies live in",
+    "deploy/observability/synthetic/fixtures/{allow,block}.json and the GATEWAY_API_KEY is",
+    "supplied to the function runtime as a secret env var out-of-band (R16.8)."
+  ],
+  "displayName": "AMF synthetic allow+block (C5)",
+  "syntheticMonitor": {
+    "cloudFunctionV2": {
+      "name": "__SYNTHETIC_FUNCTION__"
+    }
+  },
+  "period": "__PERIOD_SECONDS__s",
+  "timeout": "60s",
+  "selectedRegions": [
+    "USA",
+    "EUROPE",
+    "ASIA_PACIFIC"
+  ],
+  "userLabels": {
+    "component": "c5-synthetic",
+    "spec": "gcp-observability",
+    "managed_by": "terraform-synthetic-tf"
+  }
+}

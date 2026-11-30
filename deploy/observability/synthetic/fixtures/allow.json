@@ -1,0 +1,11 @@
+{
+  "_comment": "C5 synthetic ALLOW fixture (R16.3/R16.5). Non-sensitive, benign chat request expected to pass the firewall and return HTTP 200. Contains NO real prompt/PII/secret; running it transmits no sensitive data (R16.8).",
+  "model": "gpt-4o-mini",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Reply with the single word OK."
+    }
+  ],
+  "max_tokens": 16
+}

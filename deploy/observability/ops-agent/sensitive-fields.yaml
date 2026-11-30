@@ -1,0 +1,166 @@
+# =============================================================================
+# Documented sensitive-field list — AI Mesh Firewall observability redaction
+# Design: gcp-observability Component C1, Data Models (sensitive-field list),
+#         Decision "defense-in-depth". Requirements R3.1, R3.2, R3.3, R3.5.
+#
+# This is the version-controlled, single source of truth for the fields the Ops
+# Agent `redact_sensitive` processor EXCLUDES or MASKS from log entries before
+# they are delivered to Cloud Logging. The application already redacts raw
+# content and bounds its metric labels (Redaction_Invariant, R3.1); this list
+# is DEFENSE-IN-DEPTH so that centralizing every container's stdout into Cloud
+# Logging adds no new leakage surface.
+#
+# CRITICAL CONTRACT (R3.2): the processor derived from this list only EXCLUDES
+# or MASKS. It NEVER reconstructs, decodes, or un-redacts a field the
+# application already redacted. Nothing here reverses app-side redaction.
+#
+# This file is CONSUMED by two things that MUST stay in lock-step:
+#   1. deploy/observability/ops-agent/config.yaml  — the `redact_sensitive`
+#      modify_fields processor (task 2.2) enumerates one omit/mask entry per
+#      resolved field path below.
+#   2. The Property 1 redaction-invariant test (task 2.4) — its local Python
+#      mirror of the Ops Agent rules READS this file and must reproduce exactly
+#      the matching behavior documented here (see "Matching model" below), so
+#      the test asserts the SAME redaction the deployed processor performs.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# redact_mode: how the processor neutralizes a matched field.
+#   exclude  — the field is removed entirely from the delivered entry (omit).
+#   mask     — the field's value is replaced with the mask_value placeholder,
+#              preserving the key for queryability but destroying the value.
+# Default is `exclude` (strongest: the sensitive key never reaches Cloud
+# Logging at all). Switch to `mask` only if operators need to see that a field
+# WAS present (e.g. to confirm an auth header existed) without its value.
+# -----------------------------------------------------------------------------
+redact_mode: exclude
+mask_value: "[REDACTED]"
+
+# -----------------------------------------------------------------------------
+# Matching model (IMPORTANT — this is the contract the config.yaml processor
+# and the task-2.4 test mirror both implement). The Google Cloud Ops Agent
+# `modify_fields` processor can ONLY address a field by its exact, case-
+# sensitive, dot-separated name (e.g. jsonPayload.prompt,
+# jsonPayload.payload.inner.prompt). It has NO support for:
+#   - substring / token matching on a field NAME (so `user_prompt` is NOT
+#     caught by a rule for `prompt`; it must be listed explicitly);
+#   - wildcard / recursive nested paths (every nested path is enumerated);
+#   - array element indexing (so `messages[0].content` cannot be targeted by
+#     element — the whole `messages` field is excluded instead).
+# Therefore this list has TWO kinds of entries:
+#   sensitive_fields       — the canonical seed tokens (design Data Models).
+#   field_paths            — the concrete, exact jsonPayload dot-paths the
+#                            processor actually enumerates. Every lookalike and
+#                            nested position the fixture exercises is listed
+#                            explicitly here, because the Ops Agent cannot infer
+#                            them from the seed tokens. (See LIMITATIONS.)
+# The task-2.4 mirror MUST match field_paths EXACTLY (exact dot-path, case-
+# sensitive) to be a faithful mirror of the deployed Ops Agent behavior — it
+# must NOT implement a more powerful substring matcher, or it would pass cases
+# the real processor would leak.
+# -----------------------------------------------------------------------------
+
+# --- Canonical seed field set (design Data Models) --------------------------
+# Each entry documents its category:
+#   raw-prompt   — raw request/response text (R3.1 "raw prompt text")
+#   credential   — bearer tokens / API keys / passwords / secrets
+#   PII          — any field the app tags as personally identifiable info
+#   rule-internal— detection-rule internals (regex/weights/thresholds)
+sensitive_fields:
+  - name: prompt              # category: raw-prompt — raw request text
+  - name: messages            # category: raw-prompt — chat turns array
+  - name: completion          # category: raw-prompt — raw model output
+  - name: input_text          # category: raw-prompt — scanner input
+  - name: output_text         # category: raw-prompt — output-guard text
+  - name: authorization       # category: credential — bearer / auth header
+  - name: api_key             # category: credential — API key
+  - name: metrics_scraper_key # category: credential — METRICS_SCRAPER_KEY
+  - name: secret              # category: credential — client secret, etc.
+  - name: password            # category: credential — password
+  - name: pii                 # category: PII        — app-tagged PII
+  - name: rule_internal       # category: rule-internal — detection internals
+
+# --- Resolved exact field paths the processor enumerates --------------------
+# These are the actual jsonPayload dot-paths the config.yaml `redact_sensitive`
+# modify_fields processor omits/masks. Grouped by why they exist. EVERY path
+# the fixture (test/redaction_fixtures.jsonl) places a sensitive value in is
+# covered here — top-level seeds, the two documented nested positions, and the
+# two documented lookalike names.
+field_paths:
+  # Top-level occurrences of the seed set (exact names).
+  - path: jsonPayload.prompt              # category: raw-prompt   (fixture 0001, 0018)
+  - path: jsonPayload.messages            # category: raw-prompt   (fixture 0002 — whole array excluded; see LIMITATIONS)
+  - path: jsonPayload.completion          # category: raw-prompt   (fixture 0003)
+  - path: jsonPayload.input_text          # category: raw-prompt   (fixture 0004)
+  - path: jsonPayload.output_text         # category: raw-prompt   (fixture 0005)
+  - path: jsonPayload.authorization       # category: credential   (fixture 0006)
+  - path: jsonPayload.api_key             # category: credential   (fixture 0007)
+  - path: jsonPayload.metrics_scraper_key # category: credential   (fixture 0008)
+  - path: jsonPayload.secret              # category: credential   (fixture 0009, 0018)
+  - path: jsonPayload.password            # category: credential   (fixture 0010)
+  - path: jsonPayload.pii                 # category: PII          (fixture 0011, 0012, 0018)
+  - path: jsonPayload.rule_internal       # category: rule-internal(fixture 0013)
+
+  # Nested positions — enumerated explicitly because the Ops Agent cannot
+  # recurse. One entry per known nested path the stack can emit (R3.3).
+  - path: jsonPayload.payload.inner.prompt         # category: raw-prompt (fixture 0014)
+  - path: jsonPayload.upstream.headers.authorization # category: credential (fixture 0015)
+
+  # Lookalike field NAMES — a field whose name CONTAINS a sensitive token but
+  # is a distinct key. The Ops Agent does NOT token-match names, so each
+  # lookalike the stack is known to emit is listed as its own exact path.
+  - path: jsonPayload.user_prompt         # category: raw-prompt   (fixture 0016 — contains token 'prompt')
+  - path: jsonPayload.x_api_key           # category: credential   (fixture 0017 — contains token 'api_key')
+
+# -----------------------------------------------------------------------------
+# Benign fields that MUST survive untouched (never listed above). Documented
+# here so a future edit does not accidentally add one of these to the redaction
+# set. These are queryable envelope + non-sensitive operational fields:
+#   decision, latency_ms, model, policy_cache_version, rule_count,
+#   status_code, timestamp, level, service, component, message, request_id
+# Note: `upstream` as a plain string (e.g. "redis", fixture 0021) is benign;
+# only the specific nested path jsonPayload.upstream.headers.authorization is
+# sensitive — enumerated above, so the benign `upstream` string is untouched.
+# -----------------------------------------------------------------------------
+benign_fields:
+  - decision
+  - latency_ms
+  - model
+  - policy_cache_version
+  - rule_count
+  - status_code
+  - timestamp
+  - level
+  - service
+  - component
+  - message
+  - request_id
+
+# -----------------------------------------------------------------------------
+# LIMITATIONS (honest record for the task-2.4 Property 1 mirror and operators)
+#
+# The Ops Agent `modify_fields` processor is a NAME-ADDRESSED field editor, not
+# a content scanner. Consequences this list and its consumers must respect:
+#
+# 1. NAME-EXACT ONLY. A lookalike name is only redacted if it is enumerated in
+#    `field_paths` (that is why `user_prompt` / `x_api_key` are listed). A new,
+#    not-yet-listed lookalike (e.g. `system_prompt`, `apikey`) would pass
+#    through until added here. This is a maintenance obligation, not a silent
+#    guarantee — the app-side redaction (R3.1) remains the primary control and
+#    this processor is defense-in-depth.
+#
+# 2. NO ARRAY INDEXING. `messages[0].content` cannot be targeted per element,
+#    so the WHOLE `jsonPayload.messages` field is excluded (fixture 0002). This
+#    is safe (removes the content) but coarse (removes the array wrapper too).
+#
+# 3. NO RECURSIVE WILDCARD. Each nested path is enumerated (0014, 0015). An
+#    unanticipated nesting depth/path is not auto-covered.
+#
+# 4. EXCLUDE vs MASK trade-off. `exclude` (default) removes the key entirely —
+#    strongest. `mask` keeps the key with mask_value — use only when field
+#    PRESENCE must stay visible. Neither ever reconstructs a value (R3.2).
+#
+# The task-2.4 test mirror MUST reproduce behaviors 1–3 (exact-path, whole-
+# array, enumerated-nested) so the property test reflects what the deployed
+# processor actually does, including its limits.
+# -----------------------------------------------------------------------------

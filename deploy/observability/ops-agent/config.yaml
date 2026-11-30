@@ -1,0 +1,409 @@
+# =============================================================================
+# Google Cloud Ops Agent configuration — AI Mesh Firewall
+# Design: gcp-observability Components C1 (logging) + C2 (metrics)
+# Schema: modern Ops Agent `logging:` / `metrics:` schema
+#   (receivers: + processors: + service: { pipelines: })
+#   ref: https://cloud.google.com/logging/docs/agent/ops-agent/configuration
+#
+# Delivered to every mesh-firewall-mig VM via image bake + startup-script (D4);
+# a config change is a reproducible template roll, never a console/SSH hand edit.
+#
+# This file is authored in two tasks:
+#   - Task 2.1 (THIS task): the `logging:` block (C1 / R1 / R2)  ............. DONE
+#   - Task 3.2:             the `metrics:` block (C2 / R4 / R5)  ............. TODO
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# C1 — LOGGING PLANE (R1, R2, R3)
+# Contract: parse, label, severity-map, and redact container + VM logs on their
+# way to Cloud Logging, covering EVERY compose container (incl. per-org MCP
+# sandboxes) without touching the compose stack.
+# -----------------------------------------------------------------------------
+logging:
+  receivers:
+    # --- Docker container logs (R1.2, R1.6) ---------------------------------
+    # Tails the host's Docker JSON log files. The glob covers every container
+    # the docker-compose stack creates — gateway-1, control-1, nginx-1,
+    # workers-1, workers-beat-1, postgres-1, pgbouncer-1, redis-1, rabbitmq-1,
+    # vector-retrieval-1, guardrails-1, demo-1, mcp_broker — AND the per-org
+    # gVisor/runc MCP sandbox containers the broker spawns at runtime, because
+    # Docker writes every container's JSON log under this same path. No compose
+    # change required (D1: single collector, not a per-container sidecar).
+    #
+    # `files` receiver note: a line that is NOT valid JSON is still ingested as
+    # a plain `textPayload` entry by the pipeline (the parse_json processor is
+    # non-destructive on parse failure), so non-JSON lines are never dropped
+    # (R1.6). JSON parsing is performed by the parse_json processor below rather
+    # than on the receiver, so a malformed line falls through intact.
+    docker_logs:
+      type: files
+      include_paths:
+        - /var/lib/docker/containers/*/*-json.log
+      # Record the originating log file so the container id/name is recoverable
+      # for the R1.7 container-name label (see map_container_name processor).
+      record_log_file_path: true
+
+    # --- VM system logs (R1.4) ----------------------------------------------
+    # systemd_journald captures the VM's journald/syslog stream (the ARM64
+    # c4a VMs are journald hosts). On a non-journald host swap this for a
+    # `type: files` receiver over /var/log/syslog + /var/log/messages.
+    vm_syslog:
+      type: systemd_journald
+
+  processors:
+    # --- Parse JSON line → jsonPayload (R1.5, R2.2, R2.3, R2.5) --------------
+    # Parses each structured gateway log line (fields: timestamp, level,
+    # service, component, module, lineno, message, exc_info, request_id) into
+    # the Cloud Logging `jsonPayload` object so each field is independently
+    # queryable. On a parse failure the field is left as-is (the raw line stays
+    # in `textPayload`) — a non-JSON line is NOT rejected (R1.6).
+    #
+    # R2.5: a Structured_Log missing an expected field is ingested with the
+    # remaining fields populated. parse_json does not require any field to be
+    # present, so a missing `request_id`/`component`/etc. does NOT reject the
+    # entry — the surviving fields are populated and the entry is delivered.
+    parse_json:
+      type: parse_json
+
+    # --- Severity mapping: jsonPayload.level → LogEntry severity (R2.1) ------
+    # Maps the application `level` string onto the Cloud Logging LogEntry
+    # Severity enum. The map_severity static mapping covers the full ladder:
+    #   DEBUG→DEBUG, INFO→INFO, WARNING→WARNING, ERROR→ERROR,
+    #   CRITICAL→CRITICAL, FATAL→CRITICAL.
+    # omit_if_no_match: false keeps the entry (default INFO/DEFAULT severity)
+    # when `level` is absent or unrecognized, honoring R2.5 (missing field must
+    # not reject the entry). The source field is copied (move_from would also
+    # work); we keep jsonPayload.level queryable as well.
+    map_severity:
+      type: modify_fields
+      fields:
+        severity:
+          copy_from: jsonPayload.level
+          map_values:
+            DEBUG: DEBUG
+            INFO: INFO
+            WARNING: WARNING
+            WARN: WARNING
+            ERROR: ERROR
+            CRITICAL: CRITICAL
+            FATAL: CRITICAL
+          # Unknown / missing level → leave default severity, keep the entry.
+          map_values_exclusive: false
+
+    # --- Container-name label (R1.7) ----------------------------------------
+    # Promotes the Docker container identifier (captured from the log file path
+    # by `record_log_file_path`) to a queryable label. Combined with the
+    # GCP-resource labels (project/zone/instance) that the Ops Agent attaches
+    # automatically to every `gce_instance`-resourced entry, this satisfies
+    # R1.7 (label each entry with container name + GCP resource identifiers).
+    #
+    # NOTE (schema assumption): the Docker JSON log *path* carries the container
+    # ID (/var/lib/docker/containers/<id>/<id>-json.log), not the friendly
+    # compose name. We expose the agent-captured path/id as the
+    # `container_name` label; a downstream relabel to the compose name
+    # (e.g. ai_mesh_firewall-gateway-1) can be layered in task 3.2 / log-router
+    # time if the friendly name is required. The GCP resource identifiers
+    # (project, zone, instance) are added by the agent, not configured here.
+    map_container_name:
+      type: modify_fields
+      labels:
+        container_name:
+          copy_from: agent.log_file_path
+
+    # --- Sensitive-field redaction / exclusion (R3.1, R3.2, R3.3) -----------
+    # Defense-in-depth: EXCLUDES every field named in the version-controlled
+    # list deploy/observability/ops-agent/sensitive-fields.yaml BEFORE delivery
+    # to Cloud Logging, preserving the Redaction_Invariant (R3.1). The app
+    # already redacts raw content; this adds no leakage surface when every
+    # container's stdout is centralized.
+    #
+    # CRITICAL CONTRACT (R3.2): every entry here only REMOVES a field (omit_if).
+    # There is NO source (no move_from/copy_from/static_value that reads another
+    # field) and NO transform that reconstructs, decodes, or un-redacts a field
+    # the application already redacted. This processor can only destroy value,
+    # never recover it.
+    #
+    # Mechanism: `omit_if: <path> =~ ".*"` unsets the destination field whenever
+    # it is present with any string value (the regex matches any value incl.
+    # empty), i.e. an unconditional EXCLUDE of that exact path. (To switch to
+    # MASK mode per sensitive-fields.yaml `redact_mode: mask`, replace a line's
+    # `omit_if` with `static_value: "[REDACTED]"` — still no source field read.)
+    #
+    # Each line below is ONE exact, case-sensitive dot-path from the
+    # `field_paths:` list in sensitive-fields.yaml — they MUST stay in lock-step
+    # (and with the task-2.4 Property 1 mirror). The Ops Agent modify_fields
+    # processor is name-addressed only: it cannot token-match field NAMES,
+    # recurse nested objects, or index arrays, so lookalike names (user_prompt,
+    # x_api_key) and nested paths (payload.inner.prompt,
+    # upstream.headers.authorization) are each enumerated explicitly, and the
+    # whole `messages` array is excluded (no per-element targeting). See the
+    # LIMITATIONS section of sensitive-fields.yaml.
+    redact_sensitive:
+      type: modify_fields
+      fields:
+        # Top-level seed set (raw-prompt).
+        jsonPayload.prompt:
+          omit_if: jsonPayload.prompt =~ ".*"
+        jsonPayload.messages:                 # whole array excluded (no array indexing)
+          omit_if: jsonPayload.messages =~ ".*"
+        jsonPayload.completion:
+          omit_if: jsonPayload.completion =~ ".*"
+        jsonPayload.input_text:
+          omit_if: jsonPayload.input_text =~ ".*"
+        jsonPayload.output_text:
+          omit_if: jsonPayload.output_text =~ ".*"
+        # Top-level seed set (credential).
+        jsonPayload.authorization:
+          omit_if: jsonPayload.authorization =~ ".*"
+        jsonPayload.api_key:
+          omit_if: jsonPayload.api_key =~ ".*"
+        jsonPayload.metrics_scraper_key:
+          omit_if: jsonPayload.metrics_scraper_key =~ ".*"
+        jsonPayload.secret:
+          omit_if: jsonPayload.secret =~ ".*"
+        jsonPayload.password:
+          omit_if: jsonPayload.password =~ ".*"
+        # Top-level seed set (PII + rule-internal).
+        jsonPayload.pii:
+          omit_if: jsonPayload.pii =~ ".*"
+        jsonPayload.rule_internal:
+          omit_if: jsonPayload.rule_internal =~ ".*"
+        # Nested positions (enumerated — the agent cannot recurse).
+        jsonPayload.payload.inner.prompt:
+          omit_if: jsonPayload.payload.inner.prompt =~ ".*"
+        jsonPayload.upstream.headers.authorization:
+          omit_if: jsonPayload.upstream.headers.authorization =~ ".*"
+        # Lookalike field names (enumerated — the agent cannot token-match names).
+        jsonPayload.user_prompt:
+          omit_if: jsonPayload.user_prompt =~ ".*"
+        jsonPayload.x_api_key:
+          omit_if: jsonPayload.x_api_key =~ ".*"
+
+  service:
+    pipelines:
+      # Wire receivers → processors (R1 end-to-end).
+      # processor order matters: parse first (line→jsonPayload), then severity
+      # map (reads jsonPayload.level), then container-name label, then the
+      # redaction/exclusion pass LAST so nothing sensitive is emitted. The
+      # redact_sensitive pass runs after every field has been parsed into
+      # jsonPayload, so each enumerated sensitive path exists and is excluded
+      # before the entry leaves the agent for Cloud Logging (R3.3).
+      default_pipeline:
+        receivers:
+          - docker_logs
+          - vm_syslog
+        processors:
+          - parse_json
+          - map_severity
+          - map_container_name
+          - redact_sensitive   # FINAL processor: excludes sensitive-fields.yaml paths (R3.1/R3.2/R3.3)
+
+# -----------------------------------------------------------------------------
+# C2 — METRICS PLANE (R4, R5, R12)
+# Contract: collect host + exporter + gateway-scrape metrics into Managed
+# Service for Prometheus (Cloud Monitoring) with histogram buckets and the
+# bounded (non-PII) label set preserved. One `hostmetrics` receiver + a set of
+# `prometheus` receivers; the Ops Agent forwards prometheus-received series to
+# Managed Service for Prometheus (D2), so no self-hosted Prometheus server.
+#
+# DELIVERY NOTE (D2): the modern Ops Agent `metrics:` `type: prometheus`
+# receiver embeds a native Prometheus `config:` (the same scrape_configs shape
+# as deploy/observability/prometheus-scrape.example.yml) and ships the result
+# to Managed Service for Prometheus; bucket boundaries and label sets are
+# carried through unchanged, so `histogram_quantile` over the `_bucket` series
+# is computable in Cloud Monitoring (R4.6).
+#
+# SCRAPE-FAILURE NOTE (R4.5): every `prometheus` receiver synthesizes the
+# standard `up` series per target — `up == 1` on a healthy scrape, `up == 0`
+# on a non-200 or timeout. We do NOT add any relabel/metric_relabel rule that
+# drops or renames `up`, so a scrape failure is always observable in Cloud
+# Monitoring (and is what the R12/R13 scrape-down alerts key off of).
+#
+# BOUNDED-LABEL NOTE (R4.4, R3.5): the gateway already bounds every
+# `amf_gateway_*` label to non-PII values (org slug, model name, coarse
+# reason/decision). This config adds NO metric_relabel/label rule that derives
+# a label from request content, PII, or a secret — it ingests the series as-is,
+# preserving the Redaction_Invariant on the metrics plane.
+# -----------------------------------------------------------------------------
+metrics:
+  receivers:
+    # --- Host metrics (R5.1) ------------------------------------------------
+    # CPU / memory / disk / network throughput for the VM, every 60s. These are
+    # the per-VM saturation signals the infra dashboard (R8.6) and the VM
+    # disk/mem alerts (R13.5) consume.
+    hostmetrics:
+      type: hostmetrics
+      collection_interval: 60s
+
+    # --- Gateway Prometheus scrape (R4.1, R4.3, R4.4, R4.5, R4.6) -----------
+    # Scrapes the gateway's auth-gated /metrics on :8300 with the
+    # METRICS_SCRAPER_KEY Bearer credential (same key/shape as
+    # prometheus-scrape.example.yml). The gateway target name `gateway:8300`
+    # resolves on the compose network the Ops Agent shares with the stack.
+    #
+    # MULTIPROCESS-REGISTRY NOTE (R4.3, schema assumption): the gateway runs a
+    # multiprocess Prometheus registry (PROMETHEUS_MULTIPROC_DIR set). The
+    # aggregation across per-worker processes happens INSIDE the gateway: its
+    # /metrics handler builds a CollectorRegistry over
+    # prometheus_client.multiprocess so the exposition at :8300/metrics already
+    # presents SUMMED counters and MERGED histograms for the whole worker pool.
+    # This scrape therefore reads a single, already-aggregated endpoint — it
+    # does NOT need (and must not do) any client-side fan-in. The only
+    # requirement on our side is to scrape that one endpoint; per-worker
+    # counters are summed because the endpoint sums them. (If the gateway were
+    # ever reconfigured to expose per-worker endpoints, this receiver would
+    # need one target per worker + sum() at query time — not the case today.)
+    #
+    # HISTOGRAM NOTE (R4.6): we scrape the raw exposition, so the `_bucket`,
+    # `_sum`, `_count` series of amf_gateway_request_latency_seconds,
+    # amf_gateway_mcp_call_seconds, amf_gateway_chat_request_duration_seconds,
+    # amf_gateway_pipeline_stage_seconds, and amf_gateway_stream_ttft_seconds
+    # arrive with bucket boundaries intact — no `honor_labels`/relabel step
+    # strips `le`, so percentile queries compute.
+    gateway_scrape:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: amf_gateway
+            scheme: http
+            metrics_path: /metrics
+            # 15s mirrors prometheus-scrape.example.yml's global interval.
+            scrape_interval: 15s
+            authorization:
+              type: Bearer
+              # Resolved from the METRICS_SCRAPER_KEY env on the VM (the same
+              # value the gateway enforces); never hard-coded in the repo.
+              credentials: ${METRICS_SCRAPER_KEY}
+            static_configs:
+              - targets:
+                  - gateway:8300
+
+    # --- cadvisor: per-container CPU/memory (R5.2) --------------------------
+    # The stack already runs a `cadvisor` container; scrape its standard
+    # :8080/metrics for per-container resource series.
+    cadvisor_scrape:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: cadvisor
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 60s
+            static_configs:
+              - targets:
+                  - cadvisor:8080
+
+    # --- node-exporter: VM-level host/process metrics (R5.3) ----------------
+    # The stack already runs a `node-exporter` container on its standard
+    # :9100/metrics.
+    node_exporter:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: node_exporter
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 60s
+            static_configs:
+              - targets:
+                  - node-exporter:9100
+
+    # --- postgres-exporter: Postgres/pgbouncer connections + pool (R5.4) ----
+    # Started via `docker compose --profile observability up -d
+    # postgres-exporter`; same :9187 target as prometheus-scrape.example.yml.
+    # On the same VM the exporter is reachable at localhost:9187; `pg-exporter`
+    # (the compose service name) also resolves on the shared compose network.
+    pg_exporter:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: postgres_exporter
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 60s
+            static_configs:
+              - targets:
+                  - localhost:9187
+
+    # --- redis exporter: Redis metrics (R5.5) -------------------------------
+    # DEPENDENCY (schema assumption): a redis exporter is NOT yet in the
+    # docker-compose stack (today only cadvisor + node-exporter + the
+    # observability-profile postgres-exporter exist). This receiver targets the
+    # conventional redis_exporter :9121/metrics; wiring it requires ADDING a
+    # redis exporter service (e.g. oliver006/redis_exporter pointed at
+    # redis:6379) to the compose stack under the observability profile. Until
+    # that exporter exists the target is unreachable → this job's `up == 0`
+    # (which is the honest scrape-down signal, not a silent gap).
+    redis_exporter:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: redis_exporter
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 60s
+            static_configs:
+              - targets:
+                  - redis-exporter:9121
+
+    # --- rabbitmq exporter: RabbitMQ metrics (R5.5) -------------------------
+    # DEPENDENCY (schema assumption): like redis above, a rabbitmq exporter is
+    # NOT yet in the compose stack. RabbitMQ ships a built-in Prometheus plugin
+    # (rabbitmq_prometheus) that exposes :15692/metrics — enabling that plugin
+    # on the `rabbitmq` container is the lightest path; alternatively add a
+    # standalone kbudde/rabbitmq-exporter. This receiver targets the built-in
+    # plugin endpoint; until it is enabled the target is unreachable → `up==0`.
+    rabbitmq_exporter:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: rabbitmq_exporter
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 60s
+            static_configs:
+              - targets:
+                  - rabbitmq:15692
+
+    # --- health-exporter: /health posture gauges (R12 via C3/D7) ------------
+    # Scrapes the Component C3 health-field exporter (deploy/observability/
+    # health-exporter/, built in task 3.1) on its :9315/metrics endpoint for
+    # the amf_health_* gauges (firewall_enabled, config_sync_loaded,
+    # policy_cache_loaded, enforcement_mode{mode}, policy_cache_version,
+    # scrape_up). The exporter polls the gateway /gw-health|/health itself and
+    # sets amf_health_scrape_up==0 when the gateway health is unreachable, so
+    # the R12 security-posture/config-staleness alerts (task 8.3) have a
+    # first-class metric source. The exporter's own target `up` additionally
+    # covers the exporter being down.
+    health_exporter:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: amf_health_exporter
+            scheme: http
+            metrics_path: /metrics
+            scrape_interval: 15s
+            static_configs:
+              - targets:
+                  - health-exporter:9315
+
+  service:
+    pipelines:
+      # `host` pipeline — the VM hostmetrics receiver (R5.1).
+      host:
+        receivers:
+          - hostmetrics
+      # `prom` pipeline — the gateway scrape (R4) plus every exporter receiver
+      # (R5.2–R5.5) and the C3 health-exporter (R12). All prometheus-sourced
+      # series flow to Managed Service for Prometheus (D2). No processors: the
+      # bounded-label / Redaction_Invariant contract (R4.4/R3.5) is preserved
+      # by adding NO label-deriving transform here.
+      prom:
+        receivers:
+          - gateway_scrape
+          - cadvisor_scrape
+          - node_exporter
+          - pg_exporter
+          - redis_exporter
+          - rabbitmq_exporter
+          - health_exporter

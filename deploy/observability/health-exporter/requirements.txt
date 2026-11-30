@@ -1,0 +1,4 @@
+# AI Mesh Firewall health-field exporter (Component C3 / Decision D7).
+# Dependency-light by design: only the Prometheus client; the HTTP client is
+# the Python standard library (urllib). Pinned for reproducible image builds.
+prometheus_client==0.21.1
